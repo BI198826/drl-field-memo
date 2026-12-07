@@ -155,6 +155,24 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
 .paper .sig .who { text-align: center; font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #333; }
 .paper .foot { margin-top: 14px; font-family: Arial, Helvetica, sans-serif; font-size: 10px; color: #444; display: flex; justify-content: space-between; }
 
+/* hours */
+main.wide { max-width: 1100px; }
+.weeknav { display: flex; align-items: center; gap: 8px; }
+.weeknav b { flex: 1; text-align: center; font-family: var(--display); font-size: 20px; letter-spacing: .02em; }
+.weeknav .btn { flex: 0 0 auto; min-width: 52px; font-size: 22px; padding: 6px 12px; }
+.day-h { font-family: var(--display); font-size: 16px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); display: flex; justify-content: space-between; margin: 4px 0 -2px; }
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
+.tbl th, .tbl td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+.tbl th { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+.tbl th:first-child, .tbl td:first-child { text-align: left; }
+.tbl td.tot-c { font-weight: 700; }
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl .linkish { background: none; border: 0; padding: 0; font: inherit; font-weight: 700; color: inherit; text-decoration: underline; cursor: pointer; text-align: left; }
+.ot { color: var(--bad); font-weight: 700; }
+.appr { display: flex; flex-direction: column; gap: 8px; }
+.appr .btns .btn { flex: 1 1 110px; }
+
 @media (max-width: 400px) { .grid-lab { grid-template-columns: 1fr 1fr; } .grid-lab .total-wrap { grid-column: 1 / -1; } .totals .v { font-size: 22px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
 
@@ -212,11 +230,12 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
           labour: [{ name: 'M. Ortiz', start: '07:00', finish: '12:00', brk: 0 }, { name: 'J. Pham', start: '07:00', finish: '12:00', brk: 0 }],
           materials: [{ desc: 'Form ply 3/4"', uom: 'sheet', qty: 2 }], equipment: ['Mortar mixer'], notes: '',
           sigs: { co: { name: '', img: '', at: 0 }, client: { name: '', img: '', at: 0 } }, sample: true }
-      ]
+      ],
+      hours: []
     };
   }
 
-  const emptyData = () => ({ settings: { company: 'Dynamic Restoration Ltd', short: 'DRLTD', supervisor: '' }, nextNo: 1001, jobs: [], tickets: [] });
+  const emptyData = () => ({ settings: { company: 'Dynamic Restoration Ltd', short: 'DRLTD', supervisor: '' }, nextNo: 1001, jobs: [], tickets: [], hours: [] });
   let auth = null;
   try { auth = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); } catch (e) {}
   if (!SYNC_ON) auth = null;
@@ -236,6 +255,7 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
 
   let db = load();
   if (!db) { db = SYNC_ON ? emptyData() : sampleData(); persist(); }
+  if (!db.hours) db.hours = [];
 
   // Every save compares each project / memo with what was last synced, so any change anywhere gets sent.
   const cyrb = (str) => { let h1 = 0xdeadbeef, h2 = 0x41c6ce57; for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
@@ -245,7 +265,8 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
     const m = {};
     d.jobs.forEach((j) => { if (!j.sample) m['job:' + j.id] = j; });
     d.tickets.forEach((t) => { if (!t.sample) m['ticket:' + t.id] = t; });
-    m['settings:company'] = { company: d.settings.company, short: d.settings.short };
+    (d.hours || []).forEach((h) => (m['hours:' + h.id] = h));
+    m['settings:company'] = { company: d.settings.company, short: d.settings.short, ...(d.settings.hours ? { hours: d.settings.hours } : {}) };
     return m;
   }
   const syncState = () => db.sync || (db.sync = { cursor: 0, hash: {}, mod: {}, dirty: {}, last: 0 });
@@ -274,7 +295,7 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
     return r;
   }
 
-  let syncing = false, syncAgain = false, syncTimer = 0, syncErr = '';
+  let syncing = false, syncAgain = false, syncTimer = 0, syncErr = '', hoursErr = '';
   function scheduleSync(ms = 1200) { clearTimeout(syncTimer); syncTimer = setTimeout(runSync, ms); }
   async function runSync(full) {
     if (!SYNC_ON || !auth) return;
@@ -286,15 +307,29 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
       if (!auth.email) { const u = await (await api('/auth/v1/user')).json(); auth.email = u.email || ''; saveAuth(); if (setPass) render(); }
       const s = syncState();
       if (full) s.cursor = 0;
+      // 0. who is who (decides what this phone may send)
+      const team = await (await api('/rest/v1/team?select=email,name,role')).json();
+      if (JSON.stringify(team) !== JSON.stringify(db.team || [])) { db.team = team; changed = true; }
+      // employees only ever send their own time
+      if (isEmployee()) Object.keys(s.dirty).forEach((k) => { if (!k.startsWith('hours:')) delete s.dirty[k]; });
       // 1. send this phone's changes
       const keys = Object.keys(s.dirty);
       if (keys.length) {
         const recs = recordsOf(db), sent = {};
         const rows = keys.map((k) => { const i = k.indexOf(':'), r = recs[k]; sent[k] = s.mod[k] || Date.now(); return { kind: k.slice(0, i), id: k.slice(i + 1), data: r || {}, deleted: !r, mod: sent[k] }; });
-        for (let i = 0; i < rows.length; i += 40) {
-          await api('/rest/v1/records?on_conflict=kind,id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(rows.slice(i, i + 40)) });
+        // hours go in their own batches, so a server that is not set up for hours yet never holds up memos
+        const ok = new Set(), groups = [rows.filter((r) => r.kind !== 'hours'), rows.filter((r) => r.kind === 'hours')];
+        for (let g = 0; g < 2; g++) {
+          try {
+            for (let i = 0; i < groups[g].length; i += 40) {
+              const part = groups[g].slice(i, i + 40);
+              await api('/rest/v1/records?on_conflict=kind,id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(part) });
+              part.forEach((r) => ok.add(r.kind + ':' + r.id));
+            }
+            if (g === 1) hoursErr = '';
+          } catch (e) { if (g === 0 || !navigator.onLine) throw e; hoursErr = e.message || 'Could not send hours'; }
         }
-        keys.forEach((k) => { if (s.mod[k] === sent[k]) { delete s.dirty[k]; if (!(k in s.hash)) delete s.mod[k]; } });
+        keys.forEach((k) => { if (ok.has(k) && s.mod[k] === sent[k]) { delete s.dirty[k]; if (!(k in s.hash)) delete s.mod[k]; } });
         persist();
       }
       // 2. fetch everyone else's changes (small overlap so nothing committed late is missed)
@@ -306,15 +341,14 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
         if (rows.length < 500) break;
       }
       s.cursor = top; s.last = Date.now();
-      const team = await (await api('/rest/v1/team?select=email,name,role')).json();
-      if (JSON.stringify(team) !== JSON.stringify(db.team || [])) { db.team = team; changed = true; }
       persist();
     } catch (e) {
       syncErr = navigator.onLine ? (e.message || 'Could not reach the server') : '';
     } finally {
       syncing = false;
+      setBadge();
       if (setPass) paintSync();
-      else if (changed && ['jobs', 'job', 'all'].includes(view.name) || (changed && view.name === 'ticket' && !Object.values(sigDirty).some(Boolean))) rerenderKeepScroll();
+      else if (changed && ['jobs', 'job', 'all', 'hours', 'approve', 'sheets'].includes(view.name) || (changed && view.name === 'ticket' && !Object.values(sigDirty).some(Boolean))) rerenderKeepScroll();
       else paintSync();
       if (syncAgain) { syncAgain = false; scheduleSync(300); }
     }
@@ -329,8 +363,8 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
       delete s.dirty[k];
       if (row.deleted && !(k in s.hash) && !s.mod[k]) continue; // a delete for something this phone never had
       changed = true;
-      if (row.kind === 'settings') { if (!row.deleted) { db.settings.company = row.data.company ?? db.settings.company; db.settings.short = row.data.short ?? db.settings.short; } s.mod[k] = row.mod; touched.push(k); continue; }
-      const arr = row.kind === 'job' ? db.jobs : row.kind === 'ticket' ? db.tickets : null; if (!arr) continue;
+      if (row.kind === 'settings') { if (!row.deleted) { db.settings.company = row.data.company ?? db.settings.company; db.settings.short = row.data.short ?? db.settings.short; if (row.data.hours) db.settings.hours = row.data.hours; } s.mod[k] = row.mod; touched.push(k); continue; }
+      const arr = row.kind === 'job' ? db.jobs : row.kind === 'ticket' ? db.tickets : row.kind === 'hours' ? db.hours : null; if (!arr) continue;
       const i = arr.findIndex((x) => x.id === row.id);
       if (row.deleted) { if (i >= 0) arr.splice(i, 1); delete s.hash[k]; delete s.mod[k]; }
       else { if (i >= 0) arr[i] = row.data; else arr.push(row.data); s.mod[k] = row.mod; touched.push(k); }
@@ -348,6 +382,7 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
     if (syncing) return ['busy', 'Syncing…'];
     if (!navigator.onLine) return ['off', `No signal. ${waiting || 'Everything is saved on this phone'}${p ? ', will send when signal returns' : ''}.`];
     if (syncErr) return ['err', `Sync problem: ${syncErr}. Tap to retry.`];
+    if (hoursErr && p) return ['err', `Hours not sending yet: ${hoursErr}. They are saved on this phone.`];
     if (p) return ['busy', waiting + '…'];
     return ['ok', `All synced · ${ago}`];
   }
@@ -380,7 +415,9 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
   const pmState = (t) => t.approval?.status || 'none';
   const pmPill = (t) => ({ none: '<span class="pill">Not sent to PM</span>', sent: '<span class="pill draft">Waiting for PM</span>', approved: '<span class="pill signed">PM approved</span>', returned: '<span class="pill bad">Sent back</span>' }[pmState(t)] || '');
   const me = () => (db.team || []).find((x) => String(x.email).toLowerCase() === String(auth?.email || '').toLowerCase());
-  const myRole = () => me()?.role || 'foreman';
+  // anyone signed in who is not on the team list is an employee (hours only); before the list first loads, assume foreman
+  const myRole = () => me()?.role || ((db.team || []).length ? 'employee' : 'foreman');
+  const isEmployee = () => SYNC_ON && myRole() === 'employee';
   const canApprove = () => ['pm', 'office'].includes(myRole());
 
   let toastTimer;
@@ -411,7 +448,7 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
         <span class="m">${esc([j.client, j.po && 'PO ' + j.po].filter(Boolean).join(' · '))}${j.client || j.po ? ' · ' : ''}${ts.length} memo${ts.length === 1 ? '' : 's'}</span></button>`;
     }).join('');
     const live = db.tickets.filter((t) => job(t.jobId)), wk = isoDay(Date.now() - 6 * 864e5);
-    return bar('Field Memos', { settings: true }) + `<main>${syncLine()}
+    return bar('Field Memos', { settings: true }) + `<main>${syncLine()}${SYNC_ON && auth ? hoursHome() : ''}
       <div class="totals">
         <div class="tot"><div class="k">Projects</div><div class="v">${db.jobs.length}</div></div>
         <div class="tot"><div class="k">Memos, 7 days</div><div class="v">${live.filter((t) => t.date >= wk).length}</div></div>
@@ -617,6 +654,194 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
       <button class="btn block" data-act="exportall">Export these memos (CSV)</button></main>`;
   }
 
+  // ---------- hours: employee submits time -> chosen foreman approves or sends back -> office timesheets ----------
+  let hWeek = '', hWho = '', apScope = 'mine', shScope = 'approved';
+  const lc = (x) => String(x || '').trim().toLowerCase();
+  const myEmail = () => lc(auth?.email);
+  const myName = () => me()?.name || db.settings.supervisor || auth?.email || '';
+  const firstName = (s) => String(s || '').split(/\s+/)[0];
+  const teamName = (email) => (db.team || []).find((x) => lc(x.email) === lc(email))?.name || '';
+  const ymd = (s) => s.split('-').map(Number);
+  const addDays = (s, k) => { const [y, m, d] = ymd(s); return isoDay(new Date(y, m - 1, d + k)); };
+  const weekOf = (s) => { const [y, m, d] = ymd(s); return addDays(s, -((new Date(y, m - 1, d).getDay() + 6) % 7)); }; // weeks run Monday to Sunday
+  const shortDay = (s) => { const [y, m, d] = ymd(s); return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); };
+  const weekLabel = (ws) => { const o = { month: 'short', day: 'numeric' }, [y, m, d] = ymd(ws), [y2, m2, d2] = ymd(addDays(ws, 6));
+    return `${new Date(y, m - 1, d).toLocaleDateString(undefined, o)} – ${new Date(y2, m2 - 1, d2).toLocaleDateString(undefined, o)}, ${y2}`; };
+  const HR = () => ({ weekOT: 48, dayOT: 0, ...(db.settings.hours || {}) });
+  const hState = (h) => h.approval?.status || 'draft';
+  const hJob = (h) => (h.jobId === '_shop' ? 'Shop / no job' : job(h.jobId)?.project || h.job || 'Job removed');
+  const hPill = (h) => ({ sent: `<span class="pill draft">Waiting for ${esc(firstName(h.foremanName) || 'foreman')}</span>`, approved: '<span class="pill signed">Approved</span>', returned: '<span class="pill bad">Sent back</span>' }[hState(h)] || '<span class="pill">Not submitted</span>');
+  const approvers = () => (db.team || []).filter((x) => ['foreman', 'pm'].includes(x.role) && lc(x.email) !== myEmail()).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const canApproveHours = (h) => SYNC_ON && (canApprove() || (lc(h.foremanEmail) === myEmail() && lc(h.email) !== myEmail()));
+  const waitingForMe = () => db.hours.filter((h) => hState(h) === 'sent' && lc(h.foremanEmail) === myEmail() && lc(h.email) !== myEmail());
+  const byDateTime = (a, b) => (a.date + a.start).localeCompare(b.date + b.start);
+  const sumH = (list) => list.reduce((s, h) => s + hoursOf(h), 0);
+  function weekCalc(list, ws) {
+    const r = HR(), days = Array(7).fill(0);
+    list.forEach((h) => { for (let i = 0; i < 7; i++) if (addDays(ws, i) === h.date) days[i] += hoursOf(h); });
+    const total = days.reduce((a, b) => a + b, 0);
+    const dayOT = n(r.dayOT) > 0 ? days.reduce((s, x) => s + Math.max(0, x - n(r.dayOT)), 0) : 0;
+    const ot = dayOT + Math.max(0, total - dayOT - n(r.weekOT || 1e9));
+    return { days, total, ot, reg: total - ot };
+  }
+  function setBadge() {
+    try { const c = SYNC_ON && auth ? waitingForMe().length : 0; if (navigator.setAppBadge) { if (c) navigator.setAppBadge(c); else navigator.clearAppBadge(); } } catch (e) {}
+  }
+  const hoursHome = () => { const w = waitingForMe().length;
+    return `${w ? `<button class="btn primary block" data-act="approve">${w} time entr${w === 1 ? 'y' : 'ies'} waiting for your approval</button>` : ''}
+      <div class="btns"><button class="btn" data-act="hours">My hours</button>${canApprove() ? '<button class="btn" data-act="sheets">Timesheets</button>' : ''}${!w && canApprove() ? '<button class="btn" data-act="approve">Approve time</button>' : ''}</div>`; };
+  const hoursErrNote = () => (hoursErr ? `<p class="note bad-note" style="margin:0">Hours are saved on this phone but the server is not taking them yet (${esc(hoursErr)}). They send on their own once the office finishes setting up hours.</p>` : '');
+  const weekNav = (ws) => `<div class="weeknav"><button class="btn" data-act="hwk" data-d="-7" aria-label="Previous week">&#8249;</button><b>${esc(weekLabel(ws))}</b><button class="btn" data-act="hwk" data-d="7" aria-label="Next week">&#8250;</button></div>`;
+
+  function hRow(h, showName) {
+    const st = hState(h);
+    return `<button class="row-btn" data-act="hopen" data-id="${h.id}">
+      <span class="t">${showName ? esc(h.name) + ' · ' : ''}${esc(hJob(h))}</span><span class="r">${fmtH(hoursOf(h))}<small>hrs</small></span>
+      <span class="m">${esc(fmtTime(h.start))} – ${esc(fmtTime(h.finish))}${n(h.brk) ? ' · ' + n(h.brk) + ' min break' : ''} · ${hPill(h)}${st === 'returned' ? `<br><span class="bad-note">${esc(firstName(h.approval.name))}: ${esc(h.approval.note || '')}</span>` : ''}</span></button>`;
+  }
+
+  // my week (or, for the office and PMs, anyone's week)
+  function vHours() {
+    const ws = hWeek || (hWeek = weekOf(today())), we = addDays(ws, 6), who = hWho || myEmail(), mine = who === myEmail();
+    const list = db.hours.filter((h) => lc(h.email) === who && h.date >= ws && h.date <= we).sort(byDateTime);
+    const person = mine ? myName() : list[0]?.name || teamName(who) || who;
+    const wc = weekCalc(list, ws), appr = sumH(list.filter((h) => hState(h) === 'approved')), back = list.filter((h) => hState(h) === 'returned').length;
+    let days = '';
+    for (let i = 0; i < 7; i++) {
+      const d = addDays(ws, i), es = list.filter((h) => h.date === d); if (!es.length) continue;
+      days += `<div class="day-h"><span>${esc(shortDay(d))}</span><span>${fmtH(sumH(es))} hrs</span></div>${es.map((h) => hRow(h)).join('')}`;
+    }
+    const top = isEmployee() && mine;
+    return bar(mine ? 'My hours' : person, top ? { settings: true } : { back: true }) + `<main>${syncLine()}${hoursErrNote()}
+      ${weekNav(ws)}
+      <div class="totals"><div class="tot"><div class="k">Hours</div><div class="v">${fmtH(wc.total)}</div></div>
+        <div class="tot"><div class="k">Approved</div><div class="v">${fmtH(appr)}</div></div>
+        <div class="tot"><div class="k">${wc.ot ? 'Overtime' : 'Waiting'}</div><div class="v${wc.ot ? ' ot' : ''}">${wc.ot ? fmtH(wc.ot) : fmtH(sumH(list.filter((h) => hState(h) === 'sent')))}</div></div></div>
+      ${back && mine ? `<p class="note bad-note" style="margin:0">${back} entr${back === 1 ? 'y was' : 'ies were'} sent back. Tap ${back === 1 ? 'it' : 'one'} to fix and resubmit.</p>` : ''}
+      ${top && waitingForMe().length ? `<button class="btn primary block" data-act="approve">${waitingForMe().length} time entr${waitingForMe().length === 1 ? 'y' : 'ies'} waiting for your approval</button>` : ''}
+      <div class="list">${days || `<div class="empty">No time this week.${mine ? ' Tap <b>Submit time</b> to add a day.' : ''}</div>`}</div>
+      </main>${mine ? '<button class="fab" data-act="hnew">+ Submit time</button>' : ''}`;
+  }
+
+  let hdraft = null;
+  function blankHours() {
+    const last = db.hours.filter((h) => lc(h.email) === myEmail()).sort((a, b) => (b.created || 0) - (a.created || 0))[0];
+    const ws = hWeek || weekOf(today()), d = today() >= ws && today() <= addDays(ws, 6) ? today() : ws;
+    return { id: uid(), date: d, jobId: last?.jobId || '', foremanEmail: last?.foremanEmail || '', start: last?.start || '07:00', finish: last?.finish || '15:30', brk: last?.brk ?? 30, note: '', isNew: true };
+  }
+  function vHourForm() {
+    const h = hdraft, st = hState(h);
+    const jobs = db.jobs.filter((j) => !j.sample).slice().sort((a, b) => String(a.project).localeCompare(String(b.project)));
+    const fm = approvers(); if (h.foremanEmail && !fm.some((x) => lc(x.email) === lc(h.foremanEmail))) fm.unshift({ email: h.foremanEmail, name: h.foremanName || h.foremanEmail });
+    const brk = [0, 15, 30, 45, 60].map((m) => `<option value="${m}" ${n(h.brk) === m ? 'selected' : ''}>${m ? m + ' min' : 'None'}</option>`).join('');
+    return bar(h.isNew ? 'Submit time' : 'Edit time', { back: true }) + `<main><form id="hform" class="stack">
+      ${st === 'returned' ? `<p class="note bad-note" style="margin:0"><b>Sent back by ${esc(h.approval.name)}:</b> ${esc(h.approval.note || 'No note')}</p>` : ''}
+      ${st === 'approved' ? '<p class="note" style="margin:0">This time is already approved. Saving a change sends it back to your foreman to approve again.</p>' : ''}
+      <div class="card">
+        <label class="f">Date<input id="h-date" type="date" value="${esc(h.date)}" required></label>
+        <label class="f">Job<select id="h-job" required><option value="">Choose the job</option>${jobs.map((j) => `<option value="${j.id}" ${h.jobId === j.id ? 'selected' : ''}>${esc(j.project)}</option>`).join('')}
+          <option value="_shop" ${h.jobId === '_shop' ? 'selected' : ''}>Shop / no job</option>${h.jobId && h.jobId !== '_shop' && !job(h.jobId) ? `<option value="${esc(h.jobId)}" selected>${esc(h.job || 'Job removed')}</option>` : ''}</select></label>
+        <label class="f">Foreman who approves it<select id="h-fm" required><option value="">Choose your foreman</option>${fm.map((x) => `<option value="${esc(x.email)}" ${lc(h.foremanEmail) === lc(x.email) ? 'selected' : ''}>${esc(x.name || x.email)}</option>`).join('')}</select></label>
+        <div class="grid-lab"><label class="f"><span class="mini">Start</span><input id="h-start" type="time" value="${esc(h.start)}" required></label>
+          <label class="f"><span class="mini">Finish</span><input id="h-finish" type="time" value="${esc(h.finish)}" required></label>
+          <label class="f total-wrap"><span class="mini">Unpaid break</span><select id="h-brk">${brk}</select></label></div>
+        <div class="note">Total: <b id="h-total">${fmtH(hoursOf(h))} hrs</b></div>
+        <label class="f">Note (optional)<input id="h-note" value="${esc(h.note)}" placeholder="Anything your foreman should know"></label></div>
+      <button class="btn primary block" type="submit">${h.isNew || st === 'draft' ? 'Submit to foreman' : 'Save and resubmit'}</button>
+      ${h.isNew ? '' : '<button class="btn danger block" type="button" data-act="hdel">Delete this time</button>'}
+      </form></main>`;
+  }
+  function readHours() {
+    if (!hdraft || !$('#hform')) return;
+    hdraft.date = $('#h-date').value; hdraft.jobId = $('#h-job').value; hdraft.foremanEmail = $('#h-fm').value;
+    hdraft.start = $('#h-start').value; hdraft.finish = $('#h-finish').value; hdraft.brk = n($('#h-brk').value); hdraft.note = $('#h-note').value.trim();
+  }
+
+  // someone else's entry: details, plus approve / send back for their foreman, PMs and the office
+  function vHourView() {
+    const h = db.hours.find((x) => x.id === view.id); if (!h) { view = stack.pop() || { name: 'jobs' }; return render(), ''; }
+    const a = h.approval || {}, st = hState(h), when = (x) => (x ? esc(new Date(x).toLocaleString()) : '');
+    return bar(h.name || 'Time', { back: true }) + `<main>
+      <div class="card"><dl class="kv">
+        <dt>Employee</dt><dd>${esc(h.name)}</dd><dt>Date</dt><dd>${esc(fmtDate(h.date))}</dd><dt>Job</dt><dd>${esc(hJob(h))}</dd>
+        <dt>Time</dt><dd>${esc(fmtTime(h.start))} – ${esc(fmtTime(h.finish))}${n(h.brk) ? ', ' + n(h.brk) + ' min unpaid break' : ''}</dd>
+        <dt>Hours</dt><dd>${fmtH(hoursOf(h))}</dd><dt>Foreman</dt><dd>${esc(h.foremanName || h.foremanEmail)}</dd>
+        ${h.note ? `<dt>Note</dt><dd>${esc(h.note)}</dd>` : ''}
+        <dt>Status</dt><dd>${hPill(h)} ${st === 'sent' ? 'since ' + when(a.sentAt) : st === 'approved' ? 'by ' + esc(a.name) + ', ' + when(a.at) : st === 'returned' ? 'by ' + esc(a.name) + ': ' + esc(a.note) : ''}</dd>
+      </dl></div>
+      ${canApproveHours(h) ? `<div class="btns">${st !== 'approved' ? `<button class="btn primary" data-act="happrove" data-id="${h.id}">Approve</button>` : `<button class="btn" data-act="hunapprove" data-id="${h.id}">Undo approval</button>`}
+        ${st !== 'returned' ? `<button class="btn danger" data-act="hreturn" data-id="${h.id}">Send back</button>` : ''}</div>` : ''}
+      </main>`;
+  }
+
+  // foreman's approval list
+  function vApprove() {
+    const pool = apScope === 'all' && canApprove() ? db.hours.filter((h) => hState(h) === 'sent') : waitingForMe();
+    const list = pool.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)) || byDateTime(a, b));
+    const chip = (k, label) => `<button class="chip${apScope === k ? ' on' : ''}" data-act="apscope" data-f="${k}" aria-pressed="${apScope === k}">${label}</button>`;
+    let body = '', who = null;
+    list.forEach((h) => {
+      if (h.name !== who) { who = h.name; const mineList = list.filter((x) => x.name === who); body += `<div class="day-h"><span>${esc(who)}</span><span>${fmtH(sumH(mineList))} hrs</span></div>`; }
+      body += `<div class="card appr"><div><b>${esc(shortDay(h.date))}</b> · ${esc(hJob(h))}</div>
+        <div class="note" style="margin:0">${esc(fmtTime(h.start))} – ${esc(fmtTime(h.finish))}${n(h.brk) ? ', ' + n(h.brk) + ' min break' : ''} · <b>${fmtH(hoursOf(h))} hrs</b>${apScope === 'all' ? ' · for ' + esc(firstName(h.foremanName)) : ''}${h.note ? '<br>' + esc(h.note) : ''}</div>
+        <div class="btns"><button class="btn primary" data-act="happrove" data-id="${h.id}">Approve</button><button class="btn danger" data-act="hreturn" data-id="${h.id}">Send back</button></div></div>`;
+    });
+    return bar('Approve time', { back: true }) + `<main>${syncLine()}
+      ${canApprove() ? `<div class="chips">${chip('mine', 'Sent to me')}${chip('all', 'Everyone waiting')}</div>` : ''}
+      ${list.length > 1 ? `<button class="btn primary block" data-act="happroveall">Approve all ${list.length} (${fmtH(sumH(list))} hrs)</button>` : ''}
+      <div class="list">${body || '<div class="empty">Nothing waiting for approval.</div>'}</div></main>`;
+  }
+
+  // office / PM timesheets for payroll
+  function sheetRows(ws) {
+    const we = addDays(ws, 6), inWeek = db.hours.filter((h) => h.date >= ws && h.date <= we && hState(h) !== 'draft');
+    const people = {};
+    (db.team || []).filter((x) => ['foreman', 'employee'].includes(x.role)).forEach((x) => (people[lc(x.email)] = { email: lc(x.email), name: x.name || x.email, list: [] }));
+    inWeek.forEach((h) => { const k = lc(h.email); (people[k] ||= { email: k, name: h.name || k, list: [] }).list.push(h); });
+    return Object.values(people).sort((a, b) => String(a.name).localeCompare(String(b.name))).map((p) => {
+      const appr = p.list.filter((h) => hState(h) === 'approved'), counted = shScope === 'approved' ? appr : p.list;
+      return { ...p, calc: weekCalc(counted, ws), waiting: sumH(p.list.filter((h) => hState(h) !== 'approved')), counted };
+    });
+  }
+  function vSheets() {
+    const ws = hWeek || (hWeek = weekOf(today())), rows = sheetRows(ws);
+    const chip = (k, label) => `<button class="chip${shScope === k ? ' on' : ''}" data-act="shscope" data-f="${k}" aria-pressed="${shScope === k}">${label}</button>`;
+    const head = Array.from({ length: 7 }, (_, i) => { const d = addDays(ws, i), [y, m, dd] = ymd(d); return `<th>${new Date(y, m - 1, dd).toLocaleDateString(undefined, { weekday: 'short' })}<br>${dd}</th>`; }).join('');
+    const tr = rows.map((r) => `<tr><td><button class="linkish" data-act="hperson" data-e="${esc(r.email)}">${esc(r.name)}</button></td>${r.calc.days.map((x) => `<td>${x ? fmtH(x) : ''}</td>`).join('')}
+      <td class="tot-c">${fmtH(r.calc.total)}</td><td class="${r.calc.ot ? 'ot' : ''}">${r.calc.ot ? fmtH(r.calc.ot) : ''}</td><td>${r.waiting ? `<span class="pill draft">${fmtH(r.waiting)} not approved</span>` : r.list.length ? '<span class="pill signed">All approved</span>' : '<span class="pill">No time</span>'}</td></tr>`).join('');
+    const total = rows.reduce((s, r) => s + r.calc.total, 0);
+    return bar('Timesheets', { back: true }) + `<main class="wide">${syncLine()}${weekNav(ws)}
+      <div class="chips">${chip('approved', 'Approved time only')}${chip('all', 'All submitted time')}</div>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Employee</th>${head}<th>Total</th><th>OT</th><th>Status</th></tr></thead><tbody>${tr || '<tr><td colspan="11">No time this week.</td></tr>'}</tbody></table></div>
+      <p class="note" style="margin:0">Total ${fmtH(total)} hrs. Overtime counts hours over ${n(HR().weekOT)} a week${n(HR().dayOT) ? ` or ${n(HR().dayOT)} a day` : ''} (change in Settings). Tap a name to see each entry.</p>
+      <div class="btns"><button class="btn" data-act="hcsv" data-f="sum">Payroll summary (CSV)</button><button class="btn" data-act="hcsv" data-f="det">Every entry (CSV)</button></div></main>`;
+  }
+  function hoursCSV(ws, kind) {
+    const rows = sheetRows(ws), dates = Array.from({ length: 7 }, (_, i) => addDays(ws, i));
+    if (kind === 'sum') {
+      const out = [['Employee', 'Email', 'Week of', ...dates.map((d) => shortDay(d)), 'Total hours', 'Regular', 'Overtime', 'Hours not yet approved']];
+      rows.forEach((r) => out.push([r.name, r.email, ws, ...r.calc.days.map(fmtH), fmtH(r.calc.total), fmtH(r.calc.reg), fmtH(r.calc.ot), fmtH(r.waiting)]));
+      return out.map((r) => r.map(csvCell).join(',')).join('\r\n');
+    }
+    const out = [['Week of', 'Employee', 'Email', 'Date', 'Job', 'Client PO#', 'Start', 'Finish', 'Unpaid break (min)', 'Hours', 'Status', 'Foreman', 'Approved by', 'Approved on', 'Note']];
+    rows.forEach((r) => r.counted.slice().sort(byDateTime).forEach((h) => { const j = job(h.jobId), a = h.approval || {};
+      out.push([ws, r.name, r.email, h.date, hJob(h), j?.po || '', h.start, h.finish, n(h.brk), fmtH(hoursOf(h)), { sent: 'Waiting', approved: 'Approved', returned: 'Sent back' }[hState(h)] || '', h.foremanName || '', hState(h) === 'approved' ? a.name : '', hState(h) === 'approved' ? isoDay(a.at) : '', h.note || '']); }));
+    return out.map((r) => r.map(csvCell).join(',')).join('\r\n');
+  }
+  function returnPrompt(ids) {
+    const m = document.createElement('div'); m.className = 'modal';
+    m.innerHTML = `<div class="sheet-ui" role="dialog" aria-label="Send time back"><h3>Send back</h3><p class="note" style="margin:0">Say what needs fixing. The employee sees this note.</p>
+      <textarea id="ret-note" style="font-family:inherit;font-size:17px;min-height:96px" placeholder="e.g. Finished at 3:00, not 3:30"></textarea>
+      <div class="btns"><button class="btn" data-m="close">Cancel</button><button class="btn danger" data-m="go">Send back</button></div></div>`;
+    document.body.appendChild(m); $('#ret-note', m).focus();
+    m.addEventListener('click', (e) => {
+      const a = e.target.closest('[data-m]')?.dataset.m; if (e.target === m || a === 'close') return m.remove();
+      if (a === 'go') { const note = $('#ret-note', m).value.trim(); if (!note) { toast('Add a note first'); return; }
+        ids.forEach((id) => { const h = db.hours.find((x) => x.id === id); if (h) h.approval = { ...h.approval, status: 'returned', name: myName(), byEmail: auth?.email || '', note, at: Date.now() }; });
+        save(); m.remove(); setBadge(); if (view.name === 'hview') back(); else rerenderKeepScroll(); toast('Sent back'); }
+    });
+  }
+
   function vLogin() {
     return bar('Sign in') + `<main><form id="loginform" class="stack">
       <div class="card"><p class="note" style="margin:0">Sign in with the email and password the office gave you. You need signal for this once. After that the app works with no signal and catches up when signal returns.</p>
@@ -640,23 +865,29 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
   function vSettings() {
     const s = db.settings;
     return bar('Settings', { back: true }) + `<main><form id="sform" class="stack">
-      <div class="card"><label class="f">Company name<input id="s-company" value="${esc(s.company)}"></label>
+      ${isEmployee() ? `<div class="card"><label class="f">Your name (goes on your time)<input id="s-sup" value="${esc(s.supervisor)}"></label></div>` : `<div class="card"><label class="f">Company name<input id="s-company" value="${esc(s.company)}"></label>
         <label class="f">Short name on forms<input id="s-short" value="${esc(s.short)}"></label>
         <label class="f">${SYNC_ON ? 'Your name (default supervisor)' : 'Default supervisor'}<input id="s-sup" value="${esc(s.supervisor)}"></label>
-        <label class="f">Next memo number<input id="s-next" inputmode="numeric" value="${esc(db.nextNo)}"></label></div>
+        <label class="f">Next memo number<input id="s-next" inputmode="numeric" value="${esc(db.nextNo)}"></label></div>`}
+      ${SYNC_ON && canApprove() ? `<section class="section"><h2>Hours rules</h2><div class="card">
+        <div class="grid2"><label class="f">Overtime after (hrs a week)<input id="s-wot" inputmode="decimal" value="${esc(HR().weekOT)}"></label>
+        <label class="f">Overtime after (hrs a day, 0 = off)<input id="s-dot" inputmode="decimal" value="${esc(HR().dayOT)}"></label></div>
+        <p class="note" style="margin:0">Used for the overtime column on timesheets. Weeks run Monday to Sunday.</p></div></section>` : ''}
       <button class="btn primary block" type="submit">Save settings</button>
       ${SYNC_ON && auth ? `<section class="section"><h2>Sync</h2><div class="card">${syncLine()}
-        <p class="note" style="margin:0">Signed in as <b>${esc(auth.email)}</b> (${{ foreman: 'foreman', pm: 'project manager', office: 'office' }[myRole()] || 'foreman'}). Projects and memos are shared with every foreman, the project managers and the office.</p>
+        <p class="note" style="margin:0">Signed in as <b>${esc(auth.email)}</b> (${{ foreman: 'foreman', pm: 'project manager', office: 'office', employee: 'employee' }[myRole()] || 'foreman'}). ${isEmployee() ? 'Your time goes to the foreman you pick, then to the office.' : 'Projects and memos are shared with every foreman, the project managers and the office.'}</p>
         <div class="btns"><button type="button" class="btn" data-act="syncfull">Re-download everything</button>
         <button type="button" class="btn danger" data-act="signout">Sign out</button></div></div></section>` : ''}
-      <section class="section"><h2>Backup</h2><div class="card">
+      ${isEmployee() ? '' : `<section class="section"><h2>Backup</h2><div class="card">
         <p class="note" style="margin:0">${SYNC_ON ? 'Everything is also kept on the server. A backup file is an extra copy.' : 'Memos are stored on this phone only. Back up now and then, and before switching phones.'}</p>
         <div class="btns"><button type="button" class="btn" data-act="backup">Back up all data</button><button type="button" class="btn" data-act="restore">Restore backup</button></div>
-      </div></section></form></main>`;
+      </div></section>`}</form></main>`;
   }
 
   function render() {
-    const v = SYNC_ON && !auth ? vLogin : setPass ? vSetPass : { jobs: vJobs, jobform: vJobForm, job: vJob, edit: vEdit, ticket: vTicket, settings: vSettings, all: vAll }[view.name] || vJobs;
+    if (isEmployee() && !['hours', 'hform', 'hview', 'settings'].includes(view.name)) { view = { name: 'hours' }; stack.length = 0; hWho = ''; }
+    const v = SYNC_ON && !auth ? vLogin : setPass ? vSetPass : { jobs: vJobs, jobform: vJobForm, job: vJob, edit: vEdit, ticket: vTicket, settings: vSettings, all: vAll,
+      hours: vHours, hform: vHourForm, hview: vHourView, approve: vApprove, sheets: vSheets }[view.name] || vJobs;
     $('#app').innerHTML = v();
     paintSync();
     document.querySelectorAll('canvas[data-who]').forEach(initSig);
@@ -752,8 +983,8 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
       if (a === 'go') { try { const d = JSON.parse($('#r-text', m).value); if (!d.jobs || !d.tickets || !d.settings) throw 0;
         if (SYNC_ON) { // add / update from the backup, never remove what others have synced
           const put = (arr, x) => { const i = arr.findIndex((y) => y.id === x.id); if (i >= 0) arr[i] = x; else arr.push(x); };
-          d.jobs.filter((x) => !x.sample).forEach((x) => put(db.jobs, x)); d.tickets.filter((x) => !x.sample).forEach((x) => put(db.tickets, x));
-        } else { delete d.sync; db = d; }
+          d.jobs.filter((x) => !x.sample).forEach((x) => put(db.jobs, x)); d.tickets.filter((x) => !x.sample).forEach((x) => put(db.tickets, x)); (d.hours || []).forEach((x) => put(db.hours, x));
+        } else { delete d.sync; d.hours ||= []; db = d; }
         save(); m.remove(); view = { name: 'jobs' }; stack.length = 0; render(); toast('Backup restored'); } catch (err) { toast('That is not a valid backup file'); } }
     });
   }
@@ -772,7 +1003,7 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
     const a = b.dataset.act;
     if (b.tagName === 'BUTTON' && b.type !== 'submit') e.preventDefault();
     switch (a) {
-      case 'back': if (view.name === 'edit') draft = null; back(); break;
+      case 'back': if (view.name === 'edit') draft = null; if (view.name === 'hform') hdraft = null; back(); break;
       case 'settings': go({ name: 'settings' }); break;
       case 'newjob': go({ name: 'jobform' }); break;
       case 'editjob': go({ name: 'jobform', id: view.id }); break;
@@ -820,6 +1051,25 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
       case 'pmundo': if (confirmTap(b, 'pmundo', 'Tap again to undo the approval')) { const t = ticket(view.id); t.approval = { ...t.approval, status: 'sent', img: '', at: 0 }; save(); rerenderKeepScroll(); } break;
       case 'filter': allFilter = b.dataset.f; rerenderKeepScroll(); break;
       case 'exportall': offerFile(`FieldMemos-all-${today()}.csv`, toCSV(allMemos().map((r) => r.t)), 'text/csv', 'Export memos'); break;
+      case 'hours': hWho = ''; hWeek = ''; go({ name: 'hours' }); break;
+      case 'hperson': hWho = lc(b.dataset.e); go({ name: 'hours' }); break;
+      case 'sheets': go({ name: 'sheets' }); break;
+      case 'approve': apScope = 'mine'; go({ name: 'approve' }); break;
+      case 'apscope': apScope = b.dataset.f; rerenderKeepScroll(); break;
+      case 'shscope': shScope = b.dataset.f; rerenderKeepScroll(); break;
+      case 'hwk': hWeek = addDays(hWeek || weekOf(today()), +b.dataset.d); rerenderKeepScroll(); break;
+      case 'hnew': hdraft = blankHours(); go({ name: 'hform' }); break;
+      case 'hopen': { const h = db.hours.find((x) => x.id === b.dataset.id); if (!h) break;
+        if (lc(h.email) === myEmail()) { hdraft = JSON.parse(JSON.stringify(h)); go({ name: 'hform' }); } else go({ name: 'hview', id: h.id }); } break;
+      case 'hdel': if (confirmTap(b, 'hdel', 'Tap again to delete this time')) { db.hours = db.hours.filter((x) => x.id !== hdraft.id); save(); hdraft = null; back(); toast('Time deleted'); } break;
+      case 'happrove': { const h = db.hours.find((x) => x.id === b.dataset.id); if (!h || !canApproveHours(h)) break;
+        h.approval = { ...h.approval, status: 'approved', name: myName(), byEmail: auth?.email || '', at: Date.now(), note: '' }; save(); setBadge(); if (view.name === 'hview') back(); else rerenderKeepScroll(); toast('Approved. The office can see it now.'); } break;
+      case 'hunapprove': if (confirmTap(b, 'hun', 'Tap again to undo the approval')) { const h = db.hours.find((x) => x.id === b.dataset.id); h.approval = { ...h.approval, status: 'sent', at: 0, name: '' }; save(); rerenderKeepScroll(); } break;
+      case 'hreturn': returnPrompt([b.dataset.id]); break;
+      case 'happroveall': { const list = apScope === 'all' && canApprove() ? db.hours.filter((h) => hState(h) === 'sent') : waitingForMe();
+        if (!confirmTap(b, 'hall', `Tap again to approve all ${list.length}`)) break;
+        list.forEach((h) => (h.approval = { ...h.approval, status: 'approved', name: myName(), byEmail: auth?.email || '', at: Date.now(), note: '' })); save(); setBadge(); rerenderKeepScroll(); toast(`Approved ${list.length}`); } break;
+      case 'hcsv': { const ws = hWeek || weekOf(today()); offerFile(`Hours-${b.dataset.f === 'sum' ? 'summary' : 'detail'}-week-of-${ws}.csv`, hoursCSV(ws, b.dataset.f), 'text/csv', b.dataset.f === 'sum' ? 'Payroll summary' : 'Every time entry'); } break;
       case 'syncnow': syncErr = ''; runSync(); break;
       case 'syncfull': runSync(true); toast('Downloading everything again'); break;
       case 'signout': { const p = pendingCount();
@@ -833,8 +1083,9 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
     document.querySelectorAll('.lt').forEach((el) => (el.textContent = fmtH(hoursOf(draft.labour[+el.dataset.i])) + ' hrs'));
     const tot = $('#hrs-total'); if (tot) tot.textContent = fmtH(ticketHours(draft)) + ' hrs';
   }
-  document.addEventListener('input', (e) => { if (e.target.id === 'all-q') { allSearch = e.target.value; $('#all-list').innerHTML = allListHTML(); return; } if (view.name === 'edit' && e.target.closest('[data-list="labour"]')) liveTotals(); });
-  document.addEventListener('change', (e) => { if (view.name === 'edit' && e.target.closest('[data-list="labour"]')) liveTotals(); });
+  document.addEventListener('input', (e) => { if (e.target.id === 'all-q') { allSearch = e.target.value; $('#all-list').innerHTML = allListHTML(); return; } if (view.name === 'edit' && e.target.closest('[data-list="labour"]')) liveTotals(); if (view.name === 'hform') hoursTotal(); });
+  document.addEventListener('change', (e) => { if (view.name === 'edit' && e.target.closest('[data-list="labour"]')) liveTotals(); if (view.name === 'hform') hoursTotal(); });
+  function hoursTotal() { readHours(); const el = $('#h-total'); if (el && hdraft) el.textContent = fmtH(hoursOf(hdraft)) + ' hrs'; }
 
   document.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -891,10 +1142,25 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 3px s
       save(); const id = draft.id; draft = null;
       view = { name: 'ticket', id }; render(); window.scrollTo(0, 0); if (isNew) toast('Memo saved. Get it signed below.');
     }
+    if (f.id === 'hform') {
+      readHours(); const h = hdraft;
+      if (!h.date) { toast('Pick the date'); return; }
+      if (!h.jobId) { toast('Choose the job'); $('#h-job').focus(); return; }
+      if (!h.foremanEmail) { toast('Choose your foreman'); $('#h-fm').focus(); return; }
+      if (!h.start || !h.finish || hoursOf(h) <= 0) { toast('Check the start and finish times'); return; }
+      if (hoursOf(h) > 16 && !confirmTap($('#hform button[type=submit]'), 'hlong', `That is ${fmtH(hoursOf(h))} hours. Tap again if that is right`)) return;
+      const isNew = h.isNew; delete h.isNew;
+      const fmn = (db.team || []).find((x) => lc(x.email) === lc(h.foremanEmail));
+      Object.assign(h, { email: myEmail(), name: myName(), foremanName: fmn?.name || h.foremanName || h.foremanEmail, job: hJob(h), approval: { status: 'sent', sentAt: Date.now() } });
+      if (isNew) { h.created = Date.now(); db.hours.push(h); } else { const i = db.hours.findIndex((x) => x.id === h.id); if (i >= 0) db.hours[i] = h; else db.hours.push(h); }
+      hWeek = weekOf(h.date); save(); hdraft = null; back(); toast(`Sent to ${firstName(h.foremanName)} for approval`);
+      return;
+    }
     if (f.id === 'sform') {
       const s = db.settings;
-      s.company = $('#s-company').value.trim(); s.short = $('#s-short').value.trim() || 'DRLTD'; s.supervisor = $('#s-sup').value.trim();
-      db.nextNo = Math.max(1, parseInt($('#s-next').value, 10) || db.nextNo);
+      s.supervisor = $('#s-sup').value.trim();
+      if ($('#s-company')) { s.company = $('#s-company').value.trim(); s.short = $('#s-short').value.trim() || 'DRLTD'; db.nextNo = Math.max(1, parseInt($('#s-next').value, 10) || db.nextNo); }
+      if ($('#s-wot')) s.hours = { weekOT: Math.max(0, n($('#s-wot').value)) || 48, dayOT: Math.max(0, n($('#s-dot').value)) };
       save(); back(); toast('Settings saved');
     }
   });
